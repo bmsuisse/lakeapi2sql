@@ -3,44 +3,43 @@ name: Python Test
 on:
   push:
     branches: ["main"]
-    paths-ignore: ["README.md", "docs", ".github"]
+    paths-ignore: ["README.md", "docs"]
   pull_request:
     branches: ["main"]
-    paths-ignore: ["README.md", "docs", ".github"]
+    paths-ignore: ["README.md", "docs"]
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11"]
+        python-version: ["3.10", "3.14"]
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v6
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
-      - name: Install tooling dependencies
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+      - name: Create venv and install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install maturin pyright
-      - name: Create venv
-        run: python -m venv .venv
-      - name: Install Dependencies
+          uv venv .venv
+          source .venv/bin/activate
+          uv pip install maturin pytest polars pyarrow pytest-asyncio python-dotenv docker azure-identity ty
+      - name: Install Project
         run: |
           source .venv/bin/activate
-          pip install pytest polars pyarrow pytest-asyncio python-dotenv docker cffi azure-identity
-      - name: Install Project
-        run: maturin develop
+          maturin develop
       - name: pytest
-        shell: bash
         run: |
           source .venv/bin/activate
           pytest
-      - name: Pyright
-        run: pyright .
+      - name: ty
+        run: |
+          source .venv/bin/activate
+          ty check lakeapi2sql

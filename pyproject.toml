@@ -5,9 +5,10 @@ build-backend = "maturin"
 [project]
 name = "lakeapi2sql"
 requires-python = ">=3.10"
-version = "0.9.1"
+version = "0.10.0"
 classifiers = [
     "Programming Language :: Rust",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: Implementation :: PyPy",
 ]
@@ -21,11 +22,8 @@ azure = ["azure-identity>=1.12.0"]
 features = ["pyo3/extension-module"]
 module-name = "lakeapi2sql._lowlevel"
 
-[tool.pyright]
-venv = ".venv"
-venvPath = "."
-pythonVersion = "3.10"
-typeCheckingMode = "basic"
+[tool.ty.environment]
+python-version = "3.10"
 
 
 [tool.black]

@@ -29,7 +29,7 @@ async def prepare_connection_string(connection_string: str, aad_token: str | Non
             from azure.core.credentials import AccessToken
 
             res = credential.get_token("https://database.windows.net/.default")
-            token: AccessToken = await res if inspect.isawaitable(res) else res  # type: ignore
+            token: AccessToken = await res if inspect.isawaitable(res) else res
             aad_token = token.token
             return ";".join((p[0] + "=" + p[1] for p in parts)), aad_token
     return connection_string, aad_token

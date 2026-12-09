@@ -1,14 +1,14 @@
-use std::borrow::Borrow;
 use std::sync::Arc;
 
 use arrow::datatypes::{Field, Schema};
-use arrow::ffi_stream::ArrowArrayStreamReader;
+use arrow::ffi_stream::RecordBatchStreamReader;
 use arrow::pyarrow::FromPyArrow;
 
 use futures::TryStreamExt;
 use pyo3::exceptions::{PyConnectionError, PyIOError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::BoundObject;
 mod arrow_convert;
 pub mod bulk_insert;
 pub mod connect;
@@ -16,130 +16,132 @@ pub mod error;
 use tiberius::{FromSql, QueryItem, ResultMetadata, Row, ToSql};
 use tokio::net::TcpStream;
 
-fn field_into_dict<'a>(py: Python<'a>, field: &'a Field) -> &'a PyDict {
+fn field_into_dict<'py>(py: Python<'py>, field: &Field) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("name", field.name().clone()).unwrap();
-    d.set_item("arrow_type", field.data_type().to_string())
-        .unwrap();
-
-    d
+    d.set_item("name", field.name().clone())?;
+    d.set_item("arrow_type", field.data_type().to_string())?;
+    Ok(d)
 }
-fn into_dict(py: Python<'_>, schema: Arc<Schema>) -> &PyDict {
+
+fn into_dict<'py>(py: Python<'py>, schema: Arc<Schema>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
-    let fields: Vec<&PyDict> = schema
+    let fields = schema
         .fields
         .iter()
         .map(|f| field_into_dict(py, f))
-        .collect();
+        .collect::<PyResult<Vec<_>>>()?;
+    d.set_item("fields", fields)?;
 
-    d.set_item("fields", fields).unwrap();
-    let seq: Vec<(&PyString, &PyString)> = schema
-        .metadata
-        .iter()
-        .map(|(key, value)| (PyString::new(py, key), PyString::new(py, value)))
-        .collect();
-    let metadata = PyDict::from_sequence(py, seq.into_py(py));
-    d.set_item("metadata", metadata.unwrap()).unwrap();
-    d
+    let metadata = PyDict::new(py);
+    for (key, value) in schema.metadata.iter() {
+        metadata.set_item(key, value)?;
+    }
+    d.set_item("metadata", metadata)?;
+    Ok(d)
 }
-fn into_dict_result(py: Python<'_>, meta: Option<ResultMetadata>, rows: Vec<Row>) -> &PyDict {
+
+fn column_to_py<'py>(
+    py: Python<'py>,
+    val: &tiberius::ColumnData<'static>,
+) -> PyResult<Bound<'py, PyAny>> {
+    fn conv<'py, T: IntoPyObject<'py>>(py: Python<'py>, v: T) -> PyResult<Bound<'py, PyAny>> {
+        v.into_pyobject(py)
+            .map(BoundObject::into_any)
+            .map(BoundObject::into_bound)
+            .map_err(Into::into)
+    }
+    use tiberius::time::time::{Date, PrimitiveDateTime, Time};
+    match val {
+        tiberius::ColumnData::U8(o) => conv(py, *o),
+        tiberius::ColumnData::I16(o) => conv(py, *o),
+        tiberius::ColumnData::I32(o) => conv(py, *o),
+        tiberius::ColumnData::I64(o) => conv(py, *o),
+        tiberius::ColumnData::F32(o) => conv(py, *o),
+        tiberius::ColumnData::F64(o) => conv(py, *o),
+        tiberius::ColumnData::Bit(o) => conv(py, *o),
+        tiberius::ColumnData::String(o) => conv(py, o.as_ref().map(|x| x.to_string())),
+        tiberius::ColumnData::Guid(o) => conv(py, o.map(|x| x.to_string())),
+        tiberius::ColumnData::Binary(o) => conv(py, o.as_ref().map(|x| x.to_vec())),
+        tiberius::ColumnData::Numeric(o) => conv(py, o.map(|x| x.to_string())),
+        tiberius::ColumnData::Xml(o) => conv(py, o.as_ref().map(|x| x.to_string())),
+        tiberius::ColumnData::DateTime(o) => conv(
+            py,
+            o.map(|_| {
+                PrimitiveDateTime::from_sql(val)
+                    .unwrap()
+                    .unwrap()
+                    .to_string()
+            }),
+        ),
+        tiberius::ColumnData::SmallDateTime(o) => conv(
+            py,
+            o.map(|_| {
+                PrimitiveDateTime::from_sql(val)
+                    .unwrap()
+                    .unwrap()
+                    .to_string()
+            }),
+        ),
+        tiberius::ColumnData::Time(o) => conv(
+            py,
+            o.map(|_| Time::from_sql(val).unwrap().unwrap().to_string()),
+        ),
+        tiberius::ColumnData::Date(o) => conv(
+            py,
+            o.map(|_| Date::from_sql(val).unwrap().unwrap().to_string()),
+        ),
+        tiberius::ColumnData::DateTime2(o) => conv(
+            py,
+            o.map(|_| {
+                PrimitiveDateTime::from_sql(val)
+                    .unwrap()
+                    .unwrap()
+                    .to_string()
+            }),
+        ),
+        tiberius::ColumnData::DateTimeOffset(o) => conv(
+            py,
+            o.map(|_| {
+                PrimitiveDateTime::from_sql(val)
+                    .unwrap()
+                    .unwrap()
+                    .to_string()
+            }),
+        ),
+    }
+}
+
+fn into_dict_result<'py>(
+    py: Python<'py>,
+    meta: Option<ResultMetadata>,
+    rows: Vec<Row>,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     if let Some(meta) = meta {
-        let fields: Vec<&PyDict> = meta
+        let fields = meta
             .columns()
             .iter()
             .map(|f| {
                 let d = PyDict::new(py);
-                d.set_item("name", f.name()).unwrap();
-                d.set_item("column_type", format!("{0:?}", f.column_type()))
-                    .unwrap();
-
-                d
+                d.set_item("name", f.name())?;
+                d.set_item("column_type", format!("{0:?}", f.column_type()))?;
+                Ok(d)
             })
-            .collect();
-
-        d.set_item("columns", fields).unwrap();
+            .collect::<PyResult<Vec<_>>>()?;
+        d.set_item("columns", fields)?;
     }
-    let py_rows = PyList::new(
-        py,
-        rows.iter().map(|row| {
-            PyTuple::new(
-                py,
-                row.cells()
-                    .map(|(_c, val)| match val {
-                        tiberius::ColumnData::U8(o) => o.into_py(py),
-                        tiberius::ColumnData::I16(o) => o.into_py(py),
-                        tiberius::ColumnData::I32(o) => o.into_py(py),
-                        tiberius::ColumnData::I64(o) => o.into_py(py),
-                        tiberius::ColumnData::F32(o) => o.into_py(py),
-                        tiberius::ColumnData::F64(o) => o.into_py(py),
-                        tiberius::ColumnData::Bit(o) => o.into_py(py),
-                        tiberius::ColumnData::String(o) => {
-                            o.as_ref().map(|x| x.clone().into_owned()).into_py(py)
-                        }
-                        tiberius::ColumnData::Guid(o) => o.map(|x| x.to_string()).into_py(py),
-                        tiberius::ColumnData::Binary(o) => {
-                            o.as_ref().map(|x| x.clone().into_owned()).into_py(py)
-                        }
-                        tiberius::ColumnData::Numeric(o) => o.map(|x| x.to_string()).into_py(py),
-                        tiberius::ColumnData::Xml(o) => {
-                            o.as_ref().map(|x| x.clone().to_string()).into_py(py)
-                        }
-                        tiberius::ColumnData::DateTime(o) => o
-                            .map(|_x| {
-                                tiberius::time::time::PrimitiveDateTime::from_sql(val)
-                                    .unwrap()
-                                    .unwrap()
-                                    .to_string()
-                            })
-                            .into_py(py),
-                        tiberius::ColumnData::SmallDateTime(o) => o
-                            .map(|_x| {
-                                tiberius::time::time::PrimitiveDateTime::from_sql(val)
-                                    .unwrap()
-                                    .unwrap()
-                                    .to_string()
-                            })
-                            .into_py(py),
-                        tiberius::ColumnData::Time(o) => o
-                            .map(|_x| {
-                                tiberius::time::time::Time::from_sql(val)
-                                    .unwrap()
-                                    .unwrap()
-                                    .to_string()
-                            })
-                            .into_py(py),
-                        tiberius::ColumnData::Date(o) => o
-                            .map(|_x| {
-                                tiberius::time::time::Date::from_sql(val)
-                                    .unwrap()
-                                    .unwrap()
-                                    .to_string()
-                            })
-                            .into_py(py),
-                        tiberius::ColumnData::DateTime2(o) => o
-                            .map(|_x| {
-                                tiberius::time::time::PrimitiveDateTime::from_sql(val)
-                                    .unwrap()
-                                    .unwrap()
-                                    .to_string()
-                            })
-                            .into_py(py),
-                        tiberius::ColumnData::DateTimeOffset(o) => o
-                            .map(|_x| {
-                                tiberius::time::time::PrimitiveDateTime::from_sql(val)
-                                    .unwrap()
-                                    .unwrap()
-                                    .to_string()
-                            })
-                            .into_py(py),
-                    })
-                    .collect::<Vec<PyObject>>(),
-            )
-        }),
-    );
-    d.set_item("rows", py_rows).unwrap();
-    d
+    let py_rows = rows
+        .iter()
+        .map(|row| {
+            let cells = row
+                .cells()
+                .map(|(_c, val)| column_to_py(py, val))
+                .collect::<PyResult<Vec<_>>>()?;
+            PyTuple::new(py, cells)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    d.set_item("rows", PyList::new(py, py_rows)?)?;
+    Ok(d)
 }
 
 async fn insert_arrow_stream_to_sql_rs(
@@ -179,8 +181,9 @@ async fn insert_arrow_stream_to_sql_rs(
 }
 
 #[pyfunction]
-fn insert_arrow_stream_to_sql(
-    py: Python,
+#[pyo3(signature = (connection_string, table_name, column_names, url, user, password, aad_token=None))]
+fn insert_arrow_stream_to_sql<'py>(
+    py: Python<'py>,
     connection_string: String,
     table_name: String,
     column_names: Vec<String>,
@@ -188,8 +191,8 @@ fn insert_arrow_stream_to_sql(
     user: String,
     password: String,
     aad_token: Option<String>,
-) -> PyResult<&PyAny> {
-    pyo3_asyncio::tokio::future_into_py(py, async move {
+) -> PyResult<Bound<'py, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let res = insert_arrow_stream_to_sql_rs(
             connection_string,
             table_name,
@@ -200,10 +203,7 @@ fn insert_arrow_stream_to_sql(
             aad_token,
         )
         .await?;
-        Ok(Python::with_gil(|py| {
-            let d: Py<PyDict> = into_dict(py, res).into();
-            d
-        }))
+        Python::attach(|py| Ok(into_dict(py, res)?.unbind()))
     })
 }
 
@@ -214,16 +214,17 @@ pub struct MsSqlConnection(
 );
 
 #[pyfunction]
-fn connect_sql(
-    py: Python<'_>,
+#[pyo3(signature = (connection_string, aad_token=None))]
+fn connect_sql<'py>(
+    py: Python<'py>,
     connection_string: String,
     aad_token: Option<String>,
-) -> PyResult<&PyAny> {
-    pyo3_asyncio::tokio::future_into_py(py, async move {
+) -> PyResult<Bound<'py, PyAny>> {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let res = connect::connect_sql(&connection_string, aad_token).await;
 
         match res {
-            Ok(re) => Python::with_gil(|py| {
+            Ok(re) => Python::attach(|py| {
                 Py::new(py, MsSqlConnection(Arc::new(tokio::sync::Mutex::new(re))))
             }),
             Err(er) => Err(PyErr::new::<PyConnectionError, _>(format!(
@@ -233,7 +234,7 @@ fn connect_sql(
     })
 }
 
-struct ValueWrap(Box<dyn ToSql>);
+struct ValueWrap(Box<dyn ToSql + Send + Sync>);
 
 impl ToSql for ValueWrap {
     fn to_sql(&self) -> tiberius::ColumnData<'_> {
@@ -241,20 +242,20 @@ impl ToSql for ValueWrap {
     }
 }
 
-fn to_exec_args(args: Vec<&PyAny>) -> Result<Vec<ValueWrap>, PyErr> {
+fn to_exec_args(args: Vec<Bound<'_, PyAny>>) -> Result<Vec<ValueWrap>, PyErr> {
     let mut res: Vec<ValueWrap> = Vec::new();
-    for i in 0..args.len() {
-        let x = args[i];
+    for x in args.iter() {
         res.push(ValueWrap(if x.is_none() {
-            Box::new(Option::<i64>::None) as Box<dyn ToSql>
-        } else if let Ok(v) = x.extract::<i64>() {
-            Box::new(v) as Box<dyn ToSql>
-        } else if let Ok(v) = x.extract::<f64>() {
-            Box::new(v) as Box<dyn ToSql>
-        } else if let Ok(v) = x.extract::<String>() {
-            Box::new(v) as Box<dyn ToSql>
+            Box::new(Option::<i64>::None)
         } else if let Ok(v) = x.extract::<bool>() {
-            Box::new(v) as Box<dyn ToSql>
+            // bool must be checked before int: Python's bool is an int subclass
+            Box::new(v)
+        } else if let Ok(v) = x.extract::<i64>() {
+            Box::new(v)
+        } else if let Ok(v) = x.extract::<f64>() {
+            Box::new(v)
+        } else if let Ok(v) = x.extract::<String>() {
+            Box::new(v)
         } else {
             return Err(PyErr::new::<PyTypeError, _>("Unsupported type"));
         }))
@@ -263,46 +264,34 @@ fn to_exec_args(args: Vec<&PyAny>) -> Result<Vec<ValueWrap>, PyErr> {
 }
 
 #[pyfunction]
-fn execute_sql<'a>(
-    py: Python<'a>,
+#[pyo3(signature = (conn, query, args))]
+fn execute_sql<'py>(
+    py: Python<'py>,
     conn: &MsSqlConnection,
     query: String,
-    args: Vec<&PyAny>,
-) -> PyResult<&'a PyAny> {
-    fn into_list(els: &[u64]) -> Py<PyList> {
-        Python::with_gil(|py2| {
-            let list = PyList::new::<u64, _>(py2, vec![]);
-            for row in els {
-                list.append(row).unwrap();
-            }
-            let list2: Py<PyList> = list.into();
-            list2
-        })
-    }
+    args: Vec<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
     let nr_args = args.len();
     let tds_args = to_exec_args(args)?;
 
     let mutex = conn.0.clone();
-    pyo3_asyncio::tokio::future_into_py(py, async move {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let res = if nr_args > 0 {
             mutex
-                .clone()
                 .lock()
                 .await
                 .execute(
                     query,
                     tds_args
                         .iter()
-                        .map(|x| x.0.borrow() as &dyn ToSql)
+                        .map(|x| x as &dyn ToSql)
                         .collect::<Vec<&dyn ToSql>>()
                         .as_slice(),
                 )
                 .await
                 .map(|x| x.rows_affected().to_owned())
         } else {
-            let arc = mutex.clone();
-            let lock = arc.lock();
-            let mut conn = lock.await;
+            let mut conn = mutex.lock().await;
             let res = conn.simple_query(query).await;
             match res {
                 Ok(mut stream) => {
@@ -321,31 +310,31 @@ fn execute_sql<'a>(
         };
 
         match res {
-            Ok(re) => Ok(into_list(&re)),
+            Ok(re) => Ok(re),
             Err(er) => Err(PyErr::new::<PyIOError, _>(format!("Error executing: {er}"))),
         }
     })
 }
 
 #[pyfunction]
-fn execute_sql_with_result<'a>(
-    py: Python<'a>,
+#[pyo3(signature = (conn, query, args))]
+fn execute_sql_with_result<'py>(
+    py: Python<'py>,
     conn: &MsSqlConnection,
     query: String,
-    args: Vec<&PyAny>,
-) -> PyResult<&'a PyAny> {
+    args: Vec<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
     let tds_args = to_exec_args(args)?;
 
     let mutex = conn.0.clone();
-    pyo3_asyncio::tokio::future_into_py(py, async move {
-        let arc = mutex.clone();
-        let mut conn = arc.lock().await;
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let mut conn = mutex.lock().await;
         let res = conn
             .query(
                 query,
                 tds_args
                     .iter()
-                    .map(|x| x.0.borrow() as &dyn ToSql)
+                    .map(|x| x as &dyn ToSql)
                     .collect::<Vec<&dyn ToSql>>()
                     .as_slice(),
             )
@@ -378,10 +367,7 @@ fn execute_sql_with_result<'a>(
                         }
                     }
                 }
-                Ok(Python::with_gil(|py| {
-                    let d: Py<PyDict> = into_dict_result(py, meta, rows).into();
-                    d
-                }))
+                Python::attach(|py| Ok(into_dict_result(py, meta, rows)?.unbind()))
             }
             Err(er) => Err(PyErr::new::<PyIOError, _>(format!("Error executing: {er}"))),
         }
@@ -389,18 +375,18 @@ fn execute_sql_with_result<'a>(
 }
 
 #[pyfunction]
-fn insert_arrow_reader_to_sql<'a>(
-    py: Python<'a>,
+#[pyo3(signature = (connection_string, record_batch_reader, table_name, column_names, aad_token=None))]
+fn insert_arrow_reader_to_sql<'py>(
+    py: Python<'py>,
     connection_string: String,
-    record_batch_reader: &PyAny,
+    record_batch_reader: &Bound<'py, PyAny>,
     table_name: String,
     column_names: Vec<String>,
     aad_token: Option<String>,
-) -> PyResult<&'a PyAny> {
-    let mut reader: ArrowArrayStreamReader =
-        ArrowArrayStreamReader::from_pyarrow(record_batch_reader)?;
+) -> PyResult<Bound<'py, PyAny>> {
+    let mut reader = RecordBatchStreamReader::from_pyarrow_bound(record_batch_reader)?;
 
-    pyo3_asyncio::tokio::future_into_py(py, async move {
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let mut db_client = connect::connect_sql(&connection_string, aad_token).await?;
         let bres = bulk_insert::bulk_insert_reader(
             &mut db_client,
@@ -413,16 +399,13 @@ fn insert_arrow_reader_to_sql<'a>(
         )
         .await?;
 
-        Ok(Python::with_gil(|py| {
-            let d: Py<PyDict> = into_dict(py, bres).into();
-            d
-        }))
+        Python::attach(|py| Ok(into_dict(py, bres)?.unbind()))
     })
 }
 
 /// A Python module implemented in Rust.
 #[pymodule]
-fn _lowlevel(_py: Python, m: &PyModule) -> PyResult<()> {
+fn _lowlevel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_log::init();
     m.add_function(wrap_pyfunction!(insert_arrow_stream_to_sql, m)?)?;
     m.add_function(wrap_pyfunction!(connect_sql, m)?)?;
