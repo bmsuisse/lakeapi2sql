@@ -22,7 +22,7 @@ async def insert_record_batch_to_sql(
     reader: pa.RecordBatchReader,
     col_names: list[str] | None = None,
     aad_token: str | None = None,
-):
+) -> BulkInfo:
     connection_string, aad_token = await prepare_connection_string(connection_string, aad_token)
 
     return await lvd.insert_arrow_reader_to_sql(connection_string, reader, table_name, col_names or [], aad_token)

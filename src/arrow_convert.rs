@@ -49,6 +49,17 @@ fn to_col_dt<'a>(d: ColumnData<'_>) -> ColumnData<'a> {
     }
 }
 
+/// Timestamps are always converted to `datetime2` first; this adapts them to a `datetimeoffset`
+/// target column (values are UTC instants, so offset 0). tiberius rejects mismatching types.
+fn adapt_timestamp<'a>(d: ColumnData<'a>, coltype: &ColumnType) -> ColumnData<'a> {
+    match (coltype, d) {
+        (ColumnType::DatetimeOffsetn, ColumnData::DateTime2(dt)) => {
+            ColumnData::DateTimeOffset(dt.map(|v| tiberius::time::DateTimeOffset::new(v, 0)))
+        }
+        (_, d) => d,
+    }
+}
+
 pub(crate) fn get_token_rows<'a, 'b>(
     batch: &'a RecordBatch,
     colsnames: &'b Vec<(String, ColumnType)>,
@@ -132,17 +143,20 @@ pub(crate) fn get_token_rows<'a, 'b>(
 
                 let mut rowindex = 0;
                 for val in ba.iter() {
-                    token_rows[rowindex].push(match val {
-                        Some(vs) => {
-                            if vs < 0 {
-                                ColumnData::DateTime2(None)
-                            } else {
-                                let pt = unix_min + StdDuration::from_millis(vs as u64);
-                                to_col_dt(pt.to_sql())
+                    token_rows[rowindex].push(adapt_timestamp(
+                        match val {
+                            Some(vs) => {
+                                if vs < 0 {
+                                    ColumnData::DateTime2(None)
+                                } else {
+                                    let pt = unix_min + StdDuration::from_millis(vs as u64);
+                                    to_col_dt(pt.to_sql())
+                                }
                             }
-                        }
-                        None => ColumnData::DateTime2(None),
-                    });
+                            None => ColumnData::DateTime2(None),
+                        },
+                        coltype,
+                    ));
                     rowindex += 1;
                 }
             }
@@ -154,16 +168,21 @@ pub(crate) fn get_token_rows<'a, 'b>(
 
                 let mut rowindex = 0;
                 for val in ba.iter() {
-                    token_rows[rowindex].push(match val {
-                        Some(vs) => {
-                            if vs < 0 {
-                                ColumnData::DateTime2(None)
-                            } else {
-                                to_col_dt((unix_min + StdDuration::from_micros(vs as u64)).to_sql())
+                    token_rows[rowindex].push(adapt_timestamp(
+                        match val {
+                            Some(vs) => {
+                                if vs < 0 {
+                                    ColumnData::DateTime2(None)
+                                } else {
+                                    to_col_dt(
+                                        (unix_min + StdDuration::from_micros(vs as u64)).to_sql(),
+                                    )
+                                }
                             }
-                        }
-                        None => ColumnData::DateTime2(None),
-                    });
+                            None => ColumnData::DateTime2(None),
+                        },
+                        coltype,
+                    ));
                     rowindex += 1;
                 }
             }
@@ -175,16 +194,21 @@ pub(crate) fn get_token_rows<'a, 'b>(
 
                 let mut rowindex = 0;
                 for val in ba.iter() {
-                    token_rows[rowindex].push(match val {
-                        Some(vs) => {
-                            if vs < 0 {
-                                ColumnData::DateTime2(None)
-                            } else {
-                                to_col_dt((unix_min + StdDuration::from_nanos(vs as u64)).to_sql())
+                    token_rows[rowindex].push(adapt_timestamp(
+                        match val {
+                            Some(vs) => {
+                                if vs < 0 {
+                                    ColumnData::DateTime2(None)
+                                } else {
+                                    to_col_dt(
+                                        (unix_min + StdDuration::from_nanos(vs as u64)).to_sql(),
+                                    )
+                                }
                             }
-                        }
-                        None => ColumnData::DateTime2(None),
-                    });
+                            None => ColumnData::DateTime2(None),
+                        },
+                        coltype,
+                    ));
                     rowindex += 1;
                 }
             }

@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use arrow::ffi_stream::ArrowArrayStreamReader;
+use arrow::ffi_stream::RecordBatchStreamReader;
 use arrow::record_batch::RecordBatchReader;
 use arrow::{datatypes::Schema, ipc::reader::StreamReader, record_batch::RecordBatch};
 use futures::stream::TryStreamExt;
 use log::info;
 use tiberius::Client;
 use tiberius::ColumnType;
-use tiberius::SqlBulkCopyOptions;
+use tiberius::SqlBulkCopyOption;
 use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -19,6 +19,12 @@ use tokio::task;
 use crate::arrow_convert::get_token_rows;
 use crate::error::LakeApi2SqlError;
 
+/// Quotes a column name as a T-SQL bracket identifier. tiberius refuses unquoted names
+/// containing anything but alphanumerics and `_`, so every name must be quoted
+fn quote_ident(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
 async fn get_cols_from_table(
     db_client: &mut Client<Compat<TcpStream>>,
     table_name: &str,
@@ -28,7 +34,7 @@ async fn get_cols_from_table(
         0 => "*".to_owned(),
         _ => column_names
             .iter()
-            .map(|c| format!("[{}]", c))
+            .map(|c| quote_ident(c))
             .collect::<Vec<String>>()
             .join(", "),
     };
@@ -75,6 +81,8 @@ pub async fn bulk_insert<'a>(
 
     let collist = get_cols_from_table(db_client, table_name, column_names).await?;
     log::debug!("{:?}", collist);
+    let quoted_cols: Vec<String> = column_names.iter().map(|c| quote_ident(c)).collect();
+    let quoted_cols: Vec<&str> = quoted_cols.iter().map(|c| c.as_str()).collect();
     let cclient = reqwest::Client::new();
 
     // a bit too complex if you ask me: https://github.com/benkay86/async-applied/tree/master/reqwest-tokio-compat
@@ -112,7 +120,12 @@ pub async fn bulk_insert<'a>(
     });
     while let Some(v) = rx.recv().await {
         let mut blk = db_client
-            .bulk_insert_with_options(table_name, column_names, SqlBulkCopyOptions::TableLock, &[])
+            .bulk_insert_with_options(
+                table_name,
+                &quoted_cols,
+                SqlBulkCopyOption::TableLock.into(),
+                &[],
+            )
             .await?;
         bulk_insert_batch(table_name, &mut blk, &v, &collist).await?;
         blk.finalize().await?;
@@ -125,7 +138,7 @@ pub async fn bulk_insert_reader(
     db_client: &mut Client<Compat<TcpStream>>,
     table_name: &str,
     column_names: &[&str],
-    reader: &mut ArrowArrayStreamReader,
+    reader: &mut RecordBatchStreamReader,
 ) -> Result<Arc<Schema>, LakeApi2SqlError> {
     //let mut row = TokenRow::new();
     //row.push(1.into_sql());
@@ -134,6 +147,8 @@ pub async fn bulk_insert_reader(
 
     let collist = get_cols_from_table(db_client, table_name, column_names).await?;
     log::debug!("{:?}", collist);
+    let quoted_cols: Vec<String> = column_names.iter().map(|c| quote_ident(c)).collect();
+    let quoted_cols: Vec<&str> = quoted_cols.iter().map(|c| c.as_str()).collect();
     let schema = reader.schema();
     loop {
         match reader.next() {
@@ -142,8 +157,8 @@ pub async fn bulk_insert_reader(
                     let mut blk = db_client
                         .bulk_insert_with_options(
                             table_name,
-                            column_names,
-                            SqlBulkCopyOptions::TableLock,
+                            &quoted_cols,
+                            SqlBulkCopyOption::TableLock.into(),
                             &[],
                         )
                         .await?;
