@@ -2,7 +2,6 @@ import inspect
 from typing import Awaitable, TypedDict
 import lakeapi2sql._lowlevel as lvd
 import pyarrow as pa
-from pyarrow.cffi import ffi as arrow_ffi
 
 from lakeapi2sql.utils import prepare_connection_string
 
